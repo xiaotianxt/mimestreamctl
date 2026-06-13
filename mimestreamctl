@@ -23,6 +23,7 @@ from urllib.request import Request, urlopen
 
 
 APP_NAME = "Mimestream"
+APP_BUNDLE_ID = "com.mimestream.Mimestream"
 CORE_DATA_EPOCH_OFFSET = 978307200
 DEFAULT_MIMESTREAM_DB = (
     Path.home()
@@ -184,8 +185,20 @@ def run_osascript(script: str) -> str:
 
 def run_open(url: str) -> None:
     proc = run_process(["open", "-a", APP_NAME, url])
-    if proc.returncode != 0:
-        raise CliError(normalize_error(proc.stderr or proc.stdout))
+    if proc.returncode == 0:
+        return
+
+    primary_error = normalize_error(proc.stderr or proc.stdout)
+    bundle_proc = run_process(["open", "-b", APP_BUNDLE_ID, url])
+    if bundle_proc.returncode == 0:
+        return
+
+    bundle_error = normalize_error(bundle_proc.stderr or bundle_proc.stdout)
+    raise CliError(
+        "Could not open draft in Mimestream by app name or bundle id.\n"
+        f"open -a {APP_NAME}: {primary_error}\n"
+        f"open -b {APP_BUNDLE_ID}: {bundle_error}"
+    )
 
 
 def activate_mimestream(*, delay_seconds: float = 0.0) -> None:
@@ -700,7 +713,42 @@ def normalized_account_name(row: sqlite3.Row) -> str | None:
     return None
 
 
-def message_row_to_dict(row: sqlite3.Row, *, include_body: bool = False, include_headers: bool = True) -> dict[str, Any]:
+def message_envelope_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "to": row["to_header"],
+        "cc": row["cc_header"],
+        "bcc": row["bcc_header"],
+        "sender": row["sender_header"],
+    }
+
+
+def message_thread_headers_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "message_id": row["message_id"],
+        "in_reply_to": row["in_reply_to"],
+        "references": row["references_header"],
+        "reply_to": row["reply_to"],
+    }
+
+
+def message_state_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "is_sent": bool(row["is_sent"]),
+        "is_draft": bool(row["is_draft"]),
+        "is_in_inbox": bool(row["is_in_inbox"]),
+        "is_unread": bool(row["is_unread"]),
+        "is_trashed": bool(row["is_trashed"]),
+    }
+
+
+def message_row_to_dict(
+    row: sqlite3.Row,
+    *,
+    include_body: bool = False,
+    include_headers: bool = True,
+    include_envelope: bool = False,
+    include_state: bool = False,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": row["id"],
         "account": {
@@ -714,6 +762,7 @@ def message_row_to_dict(row: sqlite3.Row, *, include_body: bool = False, include
         "subject": row["subject"],
         "snippet": row["snippet"],
         "server_id": row["server_id"],
+        "thread_id": row["thread_id"],
         "is_trashed": bool(row["is_trashed"]),
     }
     if include_headers:
@@ -724,6 +773,11 @@ def message_row_to_dict(row: sqlite3.Row, *, include_body: bool = False, include
             "message_id": row["message_id"],
             "reply_to": row["reply_to"],
         }
+    if include_envelope:
+        payload["envelope"] = message_envelope_to_dict(row)
+        payload["thread_headers"] = message_thread_headers_to_dict(row)
+    if include_state:
+        payload["state"] = message_state_to_dict(row)
     if include_body:
         payload["body_text"] = row["body_text"]
         payload["body_html"] = row["body_html"]
@@ -758,11 +812,22 @@ SELECT
     m.ZSUBJECT AS subject,
     m.ZSNIPPET AS snippet,
     m.ZSERVERID AS server_id,
+    m.ZTHREAD AS thread_id,
+    m.ZISSENT AS is_sent,
+    m.ZISDRAFT AS is_draft,
+    m.ZISININBOX AS is_in_inbox,
+    m.ZISUNREAD AS is_unread,
     m.ZISTRASHED AS is_trashed,
+    c.ZTO AS to_header,
+    c.ZCC AS cc_header,
+    c.ZBCC AS bcc_header,
+    c.ZSENDER AS sender_header,
     c.ZLISTID AS list_id,
     c.ZLISTUNSUBSCRIBE AS list_unsubscribe,
     c.ZLISTUNSUBSCRIBEPOST AS list_unsubscribe_post,
     c.ZMESSAGEID AS message_id,
+    c.ZINREPLYTO AS in_reply_to,
+    c.ZREFERENCES AS references_header,
     c.ZREPLYTO AS reply_to
     {body_columns}
 FROM ZMESSAGE m
@@ -807,6 +872,18 @@ def fetch_messages(
         where.append("lower(coalesce(m.ZFROMHEADER, '')) LIKE ?")
         params.append(f"%{from_filter.casefold()}%")
 
+    to_filter = getattr(args, "to_filter", None)
+    if to_filter:
+        like = f"%{to_filter.casefold()}%"
+        where.append(
+            "("
+            "lower(coalesce(c.ZTO, '')) LIKE ? OR "
+            "lower(coalesce(c.ZCC, '')) LIKE ? OR "
+            "lower(coalesce(c.ZBCC, '')) LIKE ?"
+            ")"
+        )
+        params.extend([like, like, like])
+
     subject_filter = getattr(args, "subject", None)
     if subject_filter:
         where.append("lower(coalesce(m.ZSUBJECT, '')) LIKE ?")
@@ -818,11 +895,19 @@ def fetch_messages(
         where.append(
             "("
             "lower(coalesce(m.ZFROMHEADER, '')) LIKE ? OR "
+            "lower(coalesce(c.ZTO, '')) LIKE ? OR "
+            "lower(coalesce(c.ZCC, '')) LIKE ? OR "
             "lower(coalesce(m.ZSUBJECT, '')) LIKE ? OR "
             "lower(coalesce(m.ZSNIPPET, '')) LIKE ?"
             ")"
         )
-        params.extend([like, like, like])
+        params.extend([like, like, like, like, like])
+
+    if getattr(args, "sent_only", False):
+        where.append("m.ZISSENT = 1")
+
+    if getattr(args, "drafts_only", False):
+        where.append("m.ZISDRAFT = 1")
 
     since = getattr(args, "since", None)
     if since:
@@ -2100,7 +2185,16 @@ ORDER BY Z_PK
 def cmd_mail_search(args: argparse.Namespace) -> None:
     rows = fetch_messages(args, include_body=False, require_unsubscribe_signal=args.unsubscribe_only)
     messages = [
-        sanitize_message_for_output(message_row_to_dict(row, include_body=False, include_headers=True), show_urls=args.show_urls)
+        sanitize_message_for_output(
+            message_row_to_dict(
+                row,
+                include_body=False,
+                include_headers=True,
+                include_envelope=getattr(args, "show_addresses", False),
+                include_state=True,
+            ),
+            show_urls=args.show_urls,
+        )
         for row in rows
     ]
     payload: dict[str, Any] = {"count": len(messages), "summary": summarize_messages(messages)}
@@ -2109,12 +2203,30 @@ def cmd_mail_search(args: argparse.Namespace) -> None:
     print_json(payload)
 
 
+def cmd_mail_sent_search(args: argparse.Namespace) -> None:
+    args.sent_only = True
+    args.show_addresses = True
+    args.include_transactional = True
+    args.unsubscribe_only = False
+    cmd_mail_search(args)
+
+
 def cmd_mail_get(args: argparse.Namespace) -> None:
     args.limit = 1
-    rows = fetch_messages(args, include_body=args.include_body or args.include_html or args.links)
+    rows = fetch_messages(
+        args,
+        include_body=args.include_body or args.include_html or args.links,
+        filter_transactional=False,
+    )
     if not rows:
         raise CliError(f"Message not found: {args.id}")
-    message = message_row_to_dict(rows[0], include_body=args.include_body or args.include_html, include_headers=True)
+    message = message_row_to_dict(
+        rows[0],
+        include_body=args.include_body or args.include_html,
+        include_headers=True,
+        include_envelope=getattr(args, "show_addresses", False),
+        include_state=True,
+    )
     if not args.include_html:
         message.pop("body_html", None)
     if not args.include_body:
@@ -2125,6 +2237,56 @@ def cmd_mail_get(args: argparse.Namespace) -> None:
     print_json(sanitize_message_for_output(message, show_urls=args.show_urls))
 
 
+def cmd_mail_headers(args: argparse.Namespace) -> None:
+    args.limit = 1
+    rows = fetch_messages(args, include_body=False, filter_transactional=False)
+    if not rows:
+        raise CliError(f"Message not found: {args.id}")
+    row = rows[0]
+    payload = message_row_to_dict(
+        row,
+        include_body=False,
+        include_headers=True,
+        include_envelope=True,
+        include_state=True,
+    )
+    print_json(sanitize_message_for_output(payload, show_urls=args.show_urls))
+
+
+def cmd_mail_thread(args: argparse.Namespace) -> None:
+    with connect_mimestream_db(args.db) as conn:
+        seed = conn.execute(
+            "SELECT ZTHREAD AS thread_id FROM ZMESSAGE WHERE Z_PK = ?",
+            (args.id,),
+        ).fetchone()
+        if not seed:
+            raise CliError(f"Message not found: {args.id}")
+        thread_id = seed["thread_id"]
+        sql = message_select_sql(include_body=args.include_body or args.include_html)
+        sql += "\nWHERE m.ZTHREAD = ?\nORDER BY m.ZDATERECEIVED ASC"
+        rows = list(conn.execute(sql, (thread_id,)))
+
+    messages = [
+        sanitize_message_for_output(
+            message_row_to_dict(
+                row,
+                include_body=args.include_body or args.include_html,
+                include_headers=True,
+                include_envelope=True,
+                include_state=True,
+            ),
+            show_urls=args.show_urls,
+        )
+        for row in rows
+    ]
+    for message in messages:
+        if not args.include_html:
+            message.pop("body_html", None)
+        if not args.include_body:
+            message.pop("body_text", None)
+    print_json({"thread_id": thread_id, "count": len(messages), "messages": messages})
+
+
 def mail_args_have_filter(args: argparse.Namespace) -> bool:
     return any(
         [
@@ -2132,10 +2294,13 @@ def mail_args_have_filter(args: argparse.Namespace) -> bool:
             getattr(args, "ids_file", None),
             getattr(args, "account", None),
             getattr(args, "from_filter", None),
+            getattr(args, "to_filter", None),
             getattr(args, "subject", None),
             getattr(args, "query", None),
             getattr(args, "since", None),
             getattr(args, "until", None),
+            getattr(args, "sent_only", False),
+            getattr(args, "drafts_only", False),
         ]
     )
 
@@ -2623,11 +2788,15 @@ def build_parser() -> argparse.ArgumentParser:
             target.add_argument("--ids-file", help="Read exact local Mimestream message ids from a newline/comma/JSON file.")
         target.add_argument("--account", help="Account id/name/user id filter. `gmail` matches the default Gmail account.")
         target.add_argument("--from", dest="from_filter", help="Substring filter for the From header.")
+        target.add_argument("--to", dest="to_filter", help="Substring filter across To/Cc/Bcc headers.")
         target.add_argument("--subject", help="Substring filter for the subject.")
         target.add_argument("--query", help="Substring filter across From, subject, and snippet.")
         target.add_argument("--since", help="Only messages received after this time. Supports 24h, 7d, YYYY-MM-DD, or ISO datetime.")
         target.add_argument("--until", help="Only messages received before this time. Supports 24h, 7d, YYYY-MM-DD, or ISO datetime.")
-        target.add_argument("--limit", type=int, help="Maximum messages to inspect. Defaults to 50 unless --ids-file is used.")
+        limit_help = "Maximum messages to inspect. Defaults to 50 unless --ids-file is used." if include_id else "Maximum messages to inspect. Defaults to 50."
+        target.add_argument("--limit", type=int, help=limit_help)
+        target.add_argument("--sent-only", action="store_true", help="Only include messages marked as sent in the local cache.")
+        target.add_argument("--drafts-only", action="store_true", help="Only include messages marked as drafts in the local cache.")
         target.add_argument("--include-transactional", action="store_true", help="Do not filter likely transactional/security/billing messages.")
 
     accounts_parser = mail_subparsers.add_parser("accounts", help="List accounts known to the local Mimestream cache.")
@@ -2638,8 +2807,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_mail_filters(mail_search_parser)
     mail_search_parser.add_argument("--unsubscribe-only", action="store_true", help="Only include messages with an unsubscribe signal.")
     mail_search_parser.add_argument("--show-urls", action="store_true", help="Show full List-Unsubscribe headers instead of redacting tokenized URLs.")
+    mail_search_parser.add_argument("--show-addresses", action="store_true", help="Include To/Cc/Bcc, sender, and threading headers.")
     mail_search_parser.add_argument("--summary-only", action="store_true", help="Only print aggregate counts; omit per-message records.")
     mail_search_parser.set_defaults(func=cmd_mail_search)
+
+    mail_sent_search_parser = mail_subparsers.add_parser("sent-search", help="Search sent messages and include To/Cc/Bcc plus threading headers.")
+    add_mail_filters(mail_sent_search_parser)
+    mail_sent_search_parser.add_argument("--show-urls", action="store_true", help="Show full List-Unsubscribe headers instead of redacting tokenized URLs.")
+    mail_sent_search_parser.add_argument("--summary-only", action="store_true", help="Only print aggregate counts; omit per-message records.")
+    mail_sent_search_parser.set_defaults(func=cmd_mail_sent_search)
 
     mail_get_parser = mail_subparsers.add_parser("get", help="Read one message from the local Mimestream cache.")
     add_mail_db_arg(mail_get_parser)
@@ -2647,8 +2823,23 @@ def build_parser() -> argparse.ArgumentParser:
     mail_get_parser.add_argument("--include-body", action="store_true", help="Include the plain-text body.")
     mail_get_parser.add_argument("--include-html", action="store_true", help="Include the HTML body.")
     mail_get_parser.add_argument("--links", action="store_true", help="Extract links from the message body.")
+    mail_get_parser.add_argument("--show-addresses", action="store_true", help="Include To/Cc/Bcc, sender, and threading headers.")
     mail_get_parser.add_argument("--show-urls", action="store_true", help="Show full extracted URLs instead of redacted URL previews.")
     mail_get_parser.set_defaults(func=cmd_mail_get)
+
+    mail_headers_parser = mail_subparsers.add_parser("headers", help="Read addressing, message, and threading headers for one cached message.")
+    add_mail_db_arg(mail_headers_parser)
+    mail_headers_parser.add_argument("--id", type=int, required=True, help="Local Mimestream message id (ZMESSAGE.Z_PK).")
+    mail_headers_parser.add_argument("--show-urls", action="store_true", help="Show full List-Unsubscribe headers instead of redacting tokenized URLs.")
+    mail_headers_parser.set_defaults(func=cmd_mail_headers)
+
+    mail_thread_parser = mail_subparsers.add_parser("thread", help="List messages in the same local Mimestream thread as one message id.")
+    add_mail_db_arg(mail_thread_parser)
+    mail_thread_parser.add_argument("--id", type=int, required=True, help="Local Mimestream message id (ZMESSAGE.Z_PK).")
+    mail_thread_parser.add_argument("--include-body", action="store_true", help="Include plain-text bodies.")
+    mail_thread_parser.add_argument("--include-html", action="store_true", help="Include HTML bodies.")
+    mail_thread_parser.add_argument("--show-urls", action="store_true", help="Show full List-Unsubscribe headers instead of redacting tokenized URLs.")
+    mail_thread_parser.set_defaults(func=cmd_mail_thread)
 
     mail_trash_parser = mail_subparsers.add_parser("trash", help="Move matching Gmail messages to Trash using Mimestream's local cache for targeting.")
     add_mail_filters(mail_trash_parser, include_id=True)
